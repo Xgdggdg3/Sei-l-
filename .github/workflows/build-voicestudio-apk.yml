@@ -35,7 +35,10 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Evita que o Broken pipe do comando yes interrompa a compilação.
+          set +o pipefail
           yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
 
           sdkmanager \
             "platform-tools" \
@@ -47,6 +50,7 @@ jobs:
       - name: Download VoiceStudio source ZIP
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
           set -euo pipefail
 
