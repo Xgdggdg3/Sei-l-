@@ -1,66 +1,77 @@
 name: Build VoiceStudio Android APK
 
-on:
+'on':
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-voicestudio-apk.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: voicestudio-android-build
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    name: Compile Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout do repositorio
-        uses: actions/checkout@v4
-
-      - name: Baixar o ZIP do Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download source-zip \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern 'VoiceStudio-0.6.3-Phonon-corrigido-completo.zip' \
-            --dir .
-
-      - name: Extrair projeto
-        run: |
-          unzip -q VoiceStudio-0.6.3-Phonon-corrigido-completo.zip -d source
-          test -f source/VoiceStudio-0.6.3/mobile/android/settings.gradle.kts
-          test -f source/VoiceStudio-0.6.3/mobile/android/gradlew
-
-      - name: Configurar Java 21
+      - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Configurar Android SDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Instalar SDK, NDK e CMake exigidos pelo projeto
+      - name: Install Android SDK, NDK and CMake
         run: |
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager \
-            'platforms;android-36' \
-            'build-tools;36.0.0' \
-            'ndk;27.1.12297006' \
-            'cmake;3.22.1'
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.1.12297006" \
+            "cmake;3.22.1"
 
-      - name: Compilar APK de depuracao
-        working-directory: source/VoiceStudio-0.6.3/mobile/android
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Download source ZIP from GitHub Release
         env:
-          CMAKE_BUILD_PARALLEL_LEVEL: '2'
+          GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon --max-workers=2 --stacktrace assembleDebug
+          mkdir -p "$RUNNER_TEMP/voicestudio-source"
+          gh release download source-zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'VoiceStudio-0.6.3-Phonon-corrigido-completo.zip' \
+            --dir "$RUNNER_TEMP/voicestudio-source"
+          test -s "$RUNNER_TEMP/voicestudio-source/VoiceStudio-0.6.3-Phonon-corrigido-completo.zip"
 
-      - name: Publicar APK para baixar
+      - name: Extract source ZIP
+        run: |
+          mkdir -p "$RUNNER_WORKSPACE/source"
+          unzip -q "$RUNNER_TEMP/voicestudio-source/VoiceStudio-0.6.3-Phonon-corrigido-completo.zip" -d "$RUNNER_WORKSPACE/source"
+          test -f "$RUNNER_WORKSPACE/source/VoiceStudio-0.6.3/mobile/android/settings.gradle.kts"
+          test -f "$RUNNER_WORKSPACE/source/VoiceStudio-0.6.3/mobile/android/app/build.gradle.kts"
+          test -s "$RUNNER_WORKSPACE/source/VoiceStudio-0.6.3/mobile/android/core/local/src/main/jniLibs/arm64-v8a/libptts_ffi.so"
+
+      - name: Build debug APK
+        working-directory: source/VoiceStudio-0.6.3/mobile/android
+        run: |
+          gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoiceStudio-0.6.3-Phonon-APK
+          name: VoiceStudio-0.6.3-Phonon-debug-APK
           path: source/VoiceStudio-0.6.3/mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
-
