@@ -1,3 +1,4 @@
+
 name: Build VoiceStudio Android APK
 
 'on':
@@ -16,8 +17,8 @@ concurrency:
 jobs:
   build:
     name: Compile Android APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
 
     steps:
       - name: Set up Java 21
@@ -27,11 +28,15 @@ jobs:
           java-version: '21'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Install Android SDK, NDK and CMake
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
+          set -euo pipefail
+
+          yes | sdkmanager --licenses >/dev/null
+
           sdkmanager \
             "platform-tools" \
             "platforms;android-36" \
@@ -39,39 +44,75 @@ jobs:
             "ndk;27.1.12297006" \
             "cmake;3.22.1"
 
-      - name: Set up Gradle 8.13
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.13'
-
-      - name: Download source ZIP from GitHub Release
+      - name: Download VoiceStudio source ZIP
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+
           mkdir -p "$RUNNER_TEMP/voicestudio-source"
+
           gh release download source-zip \
             --repo "$GITHUB_REPOSITORY" \
             --pattern 'VoiceStudio-0.6.3-Phonon-corrigido-completo.zip' \
             --dir "$RUNNER_TEMP/voicestudio-source"
+
           test -s "$RUNNER_TEMP/voicestudio-source/VoiceStudio-0.6.3-Phonon-corrigido-completo.zip"
 
-      - name: Extract source ZIP
+      - name: Extract and verify source
+        shell: bash
         run: |
-          mkdir -p "$RUNNER_WORKSPACE/source"
-          unzip -q "$RUNNER_TEMP/voicestudio-source/VoiceStudio-0.6.3-Phonon-corrigido-completo.zip" -d "$RUNNER_WORKSPACE/source"
-          test -f "$RUNNER_WORKSPACE/source/VoiceStudio-0.6.3/mobile/android/settings.gradle.kts"
-          test -f "$RUNNER_WORKSPACE/source/VoiceStudio-0.6.3/mobile/android/app/build.gradle.kts"
-          test -s "$RUNNER_WORKSPACE/source/VoiceStudio-0.6.3/mobile/android/core/local/src/main/jniLibs/arm64-v8a/libptts_ffi.so"
+          set -euo pipefail
+
+          mkdir -p "$GITHUB_WORKSPACE/source"
+
+          unzip -q \
+            "$RUNNER_TEMP/voicestudio-source/VoiceStudio-0.6.3-Phonon-corrigido-completo.zip" \
+            -d "$GITHUB_WORKSPACE/source"
+
+          PROJECT="$GITHUB_WORKSPACE/source/VoiceStudio-0.6.3/mobile/android"
+
+          test -f "$PROJECT/gradlew"
+          test -f "$PROJECT/settings.gradle.kts"
+          test -f "$PROJECT/app/build.gradle.kts"
+          test -s "$PROJECT/core/local/src/main/jniLibs/arm64-v8a/libptts_ffi.so"
+
+          echo "Source ZIP verified successfully."
 
       - name: Build debug APK
         working-directory: source/VoiceStudio-0.6.3/mobile/android
+        shell: bash
         run: |
-          gradle --no-daemon --stacktrace :app:assembleDebug
+          set -euo pipefail
 
-      - name: Upload APK artifact
+          chmod +x ./gradlew
+
+          echo "Starting Android compilation..."
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            :app:assembleDebug
+
+      - name: Verify generated APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="source/VoiceStudio-0.6.3/mobile/android/app/build/outputs/apk/debug"
+
+          echo "Checking generated APK..."
+
+          find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print
+
+          test -n "$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print -quit)"
+
+          echo "APK generated successfully!"
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: VoiceStudio-0.6.3-Phonon-debug-APK
+          name: VoiceStudio-0.6.3-Phonon-APK
           path: source/VoiceStudio-0.6.3/mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
