@@ -1,122 +1,214 @@
+package com.voicestudio.mobile.local
 
-name: Build VoiceStudio Android APK
+import com.sun.jna.Callback
+import com.sun.jna.Library
+import com.sun.jna.Native
+import com.sun.jna.Pointer
+import com.sun.jna.Structure
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
+import java.util.zip.ZipInputStream
 
-'on':
-  workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/build-voicestudio-apk.yml'
+/** Thin JNA binding for Phonon's Android CPU library (libptts_ffi.so). */
+internal class PhononTts(modelDirectory: File, language: String = "pt") : AutoCloseable {
+    private val lock = Mutex()
+    private var handle: Pointer? = NativeApi.lib.ptts_new(modelDirectory.absolutePath, 0, language)
+        ?: throw IllegalStateException(NativeApi.error(null))
 
-permissions:
-  contents: read
+    val voices: List<String> get() = names(NativeApi.lib.ptts_voices(open()))
+    val languages: List<String> get() = names(NativeApi.lib.ptts_languages(open()))
 
-concurrency:
-  group: voicestudio-android-build
-  cancel-in-progress: true
+    private fun names(block: Pointer): List<String> {
+        val result = mutableListOf<String>()
+        var offset = 0L
+        while (true) {
+            val name = block.getString(offset, "UTF-8")
+            if (name.isEmpty()) return result
+            result += name
+            offset += name.toByteArray(Charsets.UTF_8).size + 1
+        }
+    }
 
-jobs:
-  build:
-    name: Compile Android APK
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    fun addVoice(name: String, file: File) = check(NativeApi.lib.ptts_add_voice(open(), name, file.absolutePath))
+    fun setVoice(name: String) = check(NativeApi.lib.ptts_set_voice(open(), name))
+    fun setLanguage(language: String) = check(NativeApi.lib.ptts_set_language(open(), language))
 
-    steps:
-      - name: Set up Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
+    /** Audio is returned as mono float PCM at 24 kHz. Calls are serialized per model handle. */
+    suspend fun speak(text: String, voice: String, language: String = "pt"): LocalAudio = withContext(Dispatchers.Default) {
+        require(text.isNotBlank() && text.length <= 20_000)
+        lock.withLock {
+            val h = open()
+            check(NativeApi.lib.ptts_set_language(h, language))
+            check(NativeApi.lib.ptts_set_voice(h, voice))
+            val chunks = ArrayList<FloatArray>()
+            var callbackFailure: Throwable? = null
+            val callback = NativeApi.FrameCallback { pcm, count, _ ->
+                try {
+                    val n = count.toInt()
+                    if (n <= 0 || n > 24_000 * 60) false else {
+                        chunks += pcm.getFloatArray(0, n)
+                        true
+                    }
+                } catch (t: Throwable) { callbackFailure = t; false }
+            }
+            val result = Result()
+            val ok = NativeApi.lib.ptts_speak(h, text, callback, null, result)
+            callbackFailure?.let { throw it }
+            if (ok.toInt() == 0) throw IllegalStateException(NativeApi.error(h))
+            val total = chunks.sumOf { it.size }
+            require(total > 0) { "Phonon returned no audio" }
+            val samples = FloatArray(total)
+            var offset = 0
+            chunks.forEach { chunk -> chunk.copyInto(samples, offset); offset += chunk.size }
+            LocalAudio(samples, 24_000)
+        }
+    }
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+    override fun close() {
+        handle?.let { NativeApi.lib.ptts_free(it) }
+        handle = null
+    }
 
-      - name: Install Android SDK, NDK and CMake
-        shell: bash
-        run: |
-          set -euo pipefail
+    private fun open() = handle ?: error("Phonon model is closed")
+    private fun check(ok: Byte) { if (ok.toInt() == 0) throw IllegalStateException(NativeApi.error(handle)) }
 
-          # Evita que o Broken pipe do comando yes interrompa a compilação.
-          set +o pipefail
-          yes | sdkmanager --licenses >/dev/null
-          set -o pipefail
+    @Structure.FieldOrder("frames", "samples", "ttfaMs", "totalMs")
+    internal class Result : Structure() {
+        @JvmField var frames: Int = 0
+        @JvmField var samples: Long = 0
+        @JvmField var ttfaMs: Double = 0.0
+        @JvmField var totalMs: Double = 0.0
+    }
 
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.1.12297006" \
-            "cmake;3.22.1"
+    private object NativeApi {
+        interface Api : Library {
+            fun ptts_new(dir: String, unit: Int, lang: String): Pointer?
+            fun ptts_speak(h: Pointer, text: String, cb: FrameCallback, user: Pointer?, out: PhononTts.Result): Byte
+            fun ptts_voices(h: Pointer): Pointer
+            fun ptts_languages(h: Pointer): Pointer
+            fun ptts_set_voice(h: Pointer, name: String): Byte
+            fun ptts_add_voice(h: Pointer, name: String, path: String): Byte
+            fun ptts_set_language(h: Pointer, lang: String): Byte
+            fun ptts_last_error(h: Pointer?): String?
+            fun ptts_free(h: Pointer)
+        }
+        fun interface FrameCallback : Callback { fun invoke(pcm: Pointer, count: Long, user: Pointer?): Boolean }
+        val lib: Api = Native.load("ptts_ffi", Api::class.java)
+        fun error(handle: Pointer?) = lib.ptts_last_error(handle) ?: "Phonon native runtime failed"
+    }
+}
 
-      - name: Download VoiceStudio source ZIP
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
+/** Installs only the model assets and Brazilian voice embeddings; no cloning is performed. */
+class PhononSpeechEngine(private val modelDirectory: File) {
+    companion object {
+        val brazilianVoices = linkedMapOf(
+            "Clarice" to "Clarice_sGCMzFIA53ppIngM.safetensors",
+            "Davi" to "Davi_NuUr_x5V90hSHzCJ.safetensors",
+            "Debora" to "Debora_K8mj96kYHMy8q3Hb.safetensors",
+            "Flavia" to "Flavia_gOc90Rjmv5CobHCj.safetensors",
+            "Igor" to "Igor_l7520SIXi14iEamd.safetensors",
+            "Isadora" to "Isadora_CtNvKUUMrx1h56ih.safetensors",
+            "Kaua" to "Kaua_6HftnVU1XqVBJS8t.safetensors",
+            "Manuela-Lu" to "Manuela-Lu_KgC2Nqnjj48NUiyV.safetensors",
+            "Marcelo" to "Marcelo_qDeAnE4L4bk0BRz1.safetensors",
+            "Otavio" to "Otavio_JYtmeaysoaR0Wybf.safetensors",
+            "Rafaela" to "Rafaela_6k6cRt7QJfm5ChrH.safetensors",
+            "Vitor" to "Vitor_mWgyMRkFED70QxQv.safetensors"
+        )
+    }
 
-          mkdir -p "$RUNNER_TEMP/voicestudio-source"
+    private val mutex = Mutex()
 
-          gh release download source-zip \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern 'VoiceStudio-0.6.3-Phonon-corrigido-completo.zip' \
-            --dir "$RUNNER_TEMP/voicestudio-source"
+    /** Imports the supplied extracted model folder into app-private storage. */
+    suspend fun installFrom(source: File): Unit = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            require(source.isDirectory)
+            val required = listOf("config.json", "tokenizer.json", "model.q8.gguf", "default-voice.safetensors")
+            require(required.all { File(source, it).isFile }) { "Phonon model files are incomplete" }
+            val voices = File(source, "voices")
+            require(brazilianVoices.values.all { File(voices, it).isFile }) { "Brazilian voice files are incomplete" }
+            val staging = File(modelDirectory.parentFile, modelDirectory.name + ".staging")
+            staging.deleteRecursively(); staging.mkdirs()
+            try {
+                (required + brazilianVoices.values.map { "voices/$it" }).forEach { relative ->
+                    val from = File(source, relative)
+                    val to = File(staging, relative)
+                    to.parentFile?.mkdirs()
+                    from.copyTo(to, overwrite = true)
+                }
+                modelDirectory.deleteRecursively()
+                check(staging.renameTo(modelDirectory)) { "Could not publish Phonon model" }
+            } catch (t: Throwable) { staging.deleteRecursively(); throw t }
+        }
+    }
 
-          test -s "$RUNNER_TEMP/voicestudio-source/VoiceStudio-0.6.3-Phonon-corrigido-completo.zip"
+    suspend fun voices(): List<String> = brazilianVoices.keys.toList()
 
-      - name: Extract and verify source
-        shell: bash
-        run: |
-          set -euo pipefail
+    suspend fun synthesize(text: String, voiceName: String): LocalAudio = withContext(Dispatchers.IO) {
+        require(voiceName in brazilianVoices)
+        val voiceFile = File(modelDirectory, "voices/${brazilianVoices.getValue(voiceName)}")
+        require(voiceFile.isFile) { "Selected Phonon voice is not installed" }
+        // Phonon requires user-supplied embeddings to be registered under a voice name.
+        // Load only one model for one request to keep peak memory bounded on phones.
+        android.system.Os.setenv("RAYON_NUM_THREADS", "2", true)
+        PhononTts(modelDirectory, "pt").use { tts ->
+            brazilianVoices.forEach { (name, filename) ->
+                tts.addVoice(name, File(modelDirectory, "voices/$filename"))
+            }
+            tts.speak(text, voiceName, "pt")
+        }
+    }
 
-          mkdir -p "$GITHUB_WORKSPACE/source"
+    /** Safely extracts the supplied model archive, then validates and installs its checkpoint. */
+    suspend fun installArchive(archive: File) = withContext(Dispatchers.IO) {
+        val staging = File(modelDirectory.parentFile, modelDirectory.name + ".archive")
+        staging.deleteRecursively(); staging.mkdirs()
+        try {
+            ZipInputStream(archive.inputStream().buffered()).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val relative = entry.name.replace('\\', '/').trimEnd('/')
+                    if (relative.substringAfterLast('/') == "smallcoder-303m.Q5_K_M.gguf") { zip.closeEntry(); continue }
+                    val parts = relative.split('/')
+                    require(!relative.startsWith('/') && parts.none { it.isEmpty() || it == "." || it == ".." }) { "Unsafe path in Phonon archive" }
+                    val target = File(staging, relative).canonicalFile
+                    require(target.path.startsWith(staging.canonicalPath + File.separator)) { "Unsafe path in Phonon archive" }
+                    if (entry.isDirectory) target.mkdirs() else {
+                        target.parentFile?.mkdirs()
+                        target.outputStream().buffered().use { out -> zip.copyTo(out) }
+                    }
+                    zip.closeEntry()
+                }
+            }
+            val checkpoint = sequenceOf(staging, *staging.listFiles().orEmpty()).firstOrNull { folder ->
+                folder.isDirectory && File(folder, "config.json").isFile && File(folder, "model.q8.gguf").isFile
+            } ?: throw IllegalArgumentException("Phonon checkpoint was not found in the archive")
+            val bundledVoices = File(checkpoint, "vozes_pt_br.zip")
+            if (bundledVoices.isFile && !File(checkpoint, "voices").isDirectory) {
+                val voiceDir = File(checkpoint, "voices").apply { mkdirs() }
+                ZipInputStream(bundledVoices.inputStream().buffered()).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        val relative = entry.name.replace('\\', '/')
+                        val parts = relative.split('/')
+                        require(!relative.startsWith('/') && parts.none { it.isEmpty() || it == "." || it == ".." }) { "Unsafe path in Phonon voice archive" }
+                        val target = File(voiceDir, relative).canonicalFile
+                        require(target.path.startsWith(voiceDir.canonicalPath + File.separator)) { "Unsafe path in Phonon voice archive" }
+                        if (entry.isDirectory) target.mkdirs() else {
+                            target.parentFile?.mkdirs()
+                            target.outputStream().buffered().use { out -> zip.copyTo(out) }
+                        }
+                        zip.closeEntry()
+                    }
+                }
+            }
+            installFrom(checkpoint)
+        } finally { staging.deleteRecursively() }
+    }
 
-          unzip -q \
-            "$RUNNER_TEMP/voicestudio-source/VoiceStudio-0.6.3-Phonon-corrigido-completo.zip" \
-            -d "$GITHUB_WORKSPACE/source"
-
-          PROJECT="$GITHUB_WORKSPACE/source/VoiceStudio-0.6.3/mobile/android"
-
-          test -f "$PROJECT/gradlew"
-          test -f "$PROJECT/settings.gradle.kts"
-          test -f "$PROJECT/app/build.gradle.kts"
-          test -s "$PROJECT/core/local/src/main/jniLibs/arm64-v8a/libptts_ffi.so"
-
-          echo "Source ZIP verified successfully."
-
-      - name: Build debug APK
-        working-directory: source/VoiceStudio-0.6.3/mobile/android
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          chmod +x ./gradlew
-
-          echo "Starting Android compilation..."
-
-          ./gradlew \
-            --no-daemon \
-            --stacktrace \
-            :app:assembleDebug
-
-      - name: Verify generated APK
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          APK_DIR="source/VoiceStudio-0.6.3/mobile/android/app/build/outputs/apk/debug"
-
-          echo "Checking generated APK..."
-
-          find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print
-
-          test -n "$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print -quit)"
-
-          echo "APK generated successfully!"
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: VoiceStudio-0.6.3-Phonon-APK
-          path: source/VoiceStudio-0.6.3/mobile/android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 14
+    fun isInstalled(): Boolean = listOf("config.json", "tokenizer.json", "model.q8.gguf", "default-voice.safetensors")
+        .all { File(modelDirectory, it).isFile } && brazilianVoices.values.all { File(modelDirectory, "voices/$it").isFile }
+}
